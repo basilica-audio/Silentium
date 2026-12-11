@@ -107,7 +107,13 @@ public:
     // remaining detection channels. Any other case (null, zero channels,
     // mismatched sample count) falls back to the normal self-detection
     // behaviour.
-    void process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock = nullptr);
+    //
+    // With `bypassed` the output is the input delayed by the applied lookahead,
+    // at unity gain. Detector, gate and delay line keep running, so latency
+    // stays as reported and leaving bypass replays no stale audio.
+    void process (juce::dsp::AudioBlock<float>& block,
+                  const juce::dsp::AudioBlock<float>* sidechainBlock = nullptr,
+                  bool bypassed = false);
 
     // Parameter setters, in real units (dB, ms, Hz). Safe to call every block
     // from the audio thread - no allocation/locks. Range and SC HPF are
@@ -389,7 +395,9 @@ private:
     // so this is the only place that indexes into detectionBuffer/
     // monoEnvelopeBuffer (see issue #12). Body unchanged from process()
     // itself prior to that fix.
-    void processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock);
+    void processChunk (juce::dsp::AudioBlock<float>& block,
+                       const juce::dsp::AudioBlock<float>* sidechainBlock,
+                       bool bypassed);
 
     double sampleRate = 44100.0;
     juce::uint32 numChannels = 2;
