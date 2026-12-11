@@ -110,8 +110,6 @@ void GateEngine::prepare (const juce::dsp::ProcessSpec& spec)
     lookaheadDelay.setDelay (static_cast<float> (preparedDelaySamples));
     openingRamp.setWindowSamples (preparedDelaySamples);
 
-    reset();
-
     // Prime the SC HPF coefficients immediately so the very first process()
     // call runs with correct, non-default coefficients rather than an
     // identity/uninitialised state. Assigning from the plain std::array
@@ -140,6 +138,10 @@ void GateEngine::prepare (const juce::dsp::ProcessSpec& spec)
     *scHighPass24b.state = juce::dsp::IIR::ArrayCoefficients<float>::makeHighPass (sampleRate, primedHighpassHz, butterworth4thOrderQ2);
     *scLowPass24a.state = juce::dsp::IIR::ArrayCoefficients<float>::makeLowPass (sampleRate, primedLowpassHz, butterworth4thOrderQ1);
     *scLowPass24b.state = juce::dsp::IIR::ArrayCoefficients<float>::makeLowPass (sampleRate, primedLowpassHz, butterworth4thOrderQ2);
+
+    // After the priming: IIR::Filter allocates its state when it first sees a
+    // new filter order, and that has to happen here, not in process().
+    reset();
 }
 
 void GateEngine::reset()
