@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of passing the value to the gate. No sound change for valid states. (#58)
 - `reset()` no longer writes the gain-reduction history's read index, which belongs to the
   consumer thread. Nothing reads the history yet; no sound change. (#58)
+- The first audio block after `prepareToPlay` no longer allocates memory for the sidechain
+  filters' state. No sound change. (#60)
 
 ### Security
 
