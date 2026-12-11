@@ -294,7 +294,9 @@ void GateEngine::setReleaseShapeLinear (bool shouldUseLinearRelease)
     useLinearReleaseShape = shouldUseLinearRelease;
 }
 
-void GateEngine::process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock)
+void GateEngine::process (juce::dsp::AudioBlock<float>& block,
+                          const juce::dsp::AudioBlock<float>* sidechainBlock,
+                          bool bypassed)
 {
     const auto requestedSamples = block.getNumSamples();
 
@@ -343,16 +345,18 @@ void GateEngine::process (juce::dsp::AudioBlock<float>& block, const juce::dsp::
         if (sidechainUsable)
         {
             auto sidechainChunk = sidechainBlock->getSubBlock (offset, chunkLength);
-            processChunk (chunkBlock, &sidechainChunk);
+            processChunk (chunkBlock, &sidechainChunk, bypassed);
         }
         else
         {
-            processChunk (chunkBlock, nullptr);
+            processChunk (chunkBlock, nullptr, bypassed);
         }
     }
 }
 
-void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock)
+void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block,
+                               const juce::dsp::AudioBlock<float>* sidechainBlock,
+                               bool bypassed)
 {
     const auto numSamples = block.getNumSamples();
 
@@ -765,7 +769,11 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
                 delayed = lookaheadDelay.popSample (static_cast<int> (channel));
             }
 
-            if (listenMode)
+            if (bypassed)
+            {
+                channelData[sample] = delayed;
+            }
+            else if (listenMode)
             {
                 // Listen bypasses the gain computer entirely: audition
                 // exactly what the detector hears (post SC HPF, pre
@@ -789,6 +797,10 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
     if (detectorOverflowed)
     {
         reset();
-        block.clear();
+
+        // In bypass the block holds the dry signal, which the detector does
+        // not touch.
+        if (! bypassed)
+            block.clear();
     }
 }

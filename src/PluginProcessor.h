@@ -28,6 +28,10 @@ public:
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
+    // Delays the dry signal by the reported latency, so bypassing does not
+    // shift the track against the host's delay compensation.
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
     //==============================================================================
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override;
@@ -201,6 +205,8 @@ private:
     // per processBlock(); factored out so those two call sites cannot drift
     // apart and leave a parameter applied in one path but not the other.
     void applyParametersToEngine();
+
+    void processInternal (juce::AudioBuffer<float>& buffer, bool bypassed);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SilentiumAudioProcessor)
 };

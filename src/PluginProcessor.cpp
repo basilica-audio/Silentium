@@ -294,6 +294,16 @@ bool SilentiumAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
 
 void SilentiumAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
+    processInternal (buffer, false);
+}
+
+void SilentiumAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    processInternal (buffer, true);
+}
+
+void SilentiumAudioProcessor::processInternal (juce::AudioBuffer<float>& buffer, bool bypassed)
+{
     juce::ScopedNoDenormals noDenormals;
 
     // The main bus is constrained to in == out (mono or stereo, see
@@ -336,7 +346,16 @@ void SilentiumAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
             meterInputLevelDb.store (levelDb, std::memory_order_relaxed);
     }
 
-    engine.process (mainBlock, sidechainBlockPtr);
+    engine.process (mainBlock, sidechainBlockPtr, bypassed);
+
+    if (bypassed)
+    {
+        // Nothing is being attenuated, whatever the gate is doing inside.
+        meterGainReductionDb.store (0.0f, std::memory_order_relaxed);
+        meterGainReductionMinDb.store (0.0f, std::memory_order_relaxed);
+        meterGainReductionMaxDb.store (0.0f, std::memory_order_relaxed);
+        return;
+    }
 
     // Gain-reduction side, read after process() so it reflects this block's
     // final ramp position.
@@ -430,6 +449,18 @@ void SilentiumAudioProcessor::setStateInformation (const void* data, int sizeInB
             // strictly better than refusing and leaving the user with
             // whatever happened to be dialled in.
             break;
+    }
+
+    // "nan" and "inf" parse as numbers and pass through the parameter ranges'
+    // clamping. Drop such entries so the parameter falls back to its default.
+    for (auto* child = xmlState->getFirstChildElement(); child != nullptr;)
+    {
+        auto* next = child->getNextElement();
+
+        if (child->hasAttribute ("value") && ! std::isfinite (static_cast<float> (child->getDoubleAttribute ("value"))))
+            xmlState->removeChildElement (child, true);
+
+        child = next;
     }
 
     apvts.replaceState (juce::ValueTree::fromXml (*xmlState));

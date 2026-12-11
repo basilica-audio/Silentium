@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets the plugin. Non-finite samples are replaced with silence; if very large finite input
   overflows the detector filters, the engine resets itself and mutes that block. Does not
   change the sound for finite input at any setting. (#57)
+- Host bypass now delays the dry signal by the reported lookahead latency, so a bypassed track
+  stays aligned and un-bypassing no longer replays stale audio. Changes the bypassed signal's
+  timing only; no change to the processed sound. (#58)
+- A saved state with a `nan` or `inf` parameter value now loads that parameter at its default
+  instead of passing the value to the gate. No sound change for valid states. (#58)
 
 ### Security
 
