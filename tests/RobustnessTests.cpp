@@ -121,9 +121,7 @@ TEST_CASE ("NaN/Inf input samples do not crash processBlock, and reset() lets cl
 
     juce::MidiBuffer midi;
 
-    // Feeding pathological input is not something the gate is expected to
-    // sanitise on its own (that is the host's job) - the contract under
-    // test is that it must not crash, hang, or throw.
+    // Recovery without reset() is covered in NonFiniteInputTests.cpp.
     CHECK_NOTHROW (processor.processBlock (buffer, midi));
 
     // reset() clears every filter/envelope/delay-line's internal state

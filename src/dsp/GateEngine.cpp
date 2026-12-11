@@ -1,4 +1,5 @@
 #include "GateEngine.h"
+#include "NonFiniteGuard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -337,6 +338,8 @@ void GateEngine::process (juce::dsp::AudioBlock<float>& block, const juce::dsp::
         const auto chunkLength = juce::jmin (chunkLimit, requestedSamples - offset);
         auto chunkBlock = block.getSubBlock (offset, chunkLength);
 
+        NonFiniteGuard::sanitise (chunkBlock);
+
         if (sidechainUsable)
         {
             auto sidechainChunk = sidechainBlock->getSubBlock (offset, chunkLength);
@@ -384,6 +387,9 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
     {
         detectionSub.copyFrom (block);
     }
+
+    // The external sidechain is read-only, so it is sanitised in the copy.
+    NonFiniteGuard::sanitise (detectionSub);
 
     // v0.4.0 SC Slope: the 24 dB/oct chain filters the same *unfiltered*
     // detection input, independently, so it must be copied off before the
@@ -448,6 +454,10 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
     auto* monoData = monoEnvelopeBuffer.getWritePointer (0);
     const auto detectionChannels = detectionSub.getNumChannels();
 
+    // Very large but finite input can still overflow the sidechain filters.
+    // The stereo-link max() below silently drops a NaN, so check each sample.
+    auto detectorOverflowed = false;
+
     for (size_t sample = 0; sample < numSamples; ++sample)
     {
         const auto slopeWeight = slopeMix.getNextValue();
@@ -460,6 +470,7 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
             const auto blended = (1.0f - slopeWeight) * wide[sample] + slopeWeight * steep;
 
             wide[sample] = blended;
+            detectorOverflowed = detectorOverflowed || ! std::isfinite (blended);
             maxAbs = std::max (maxAbs, std::abs (blended));
         }
 
@@ -771,5 +782,13 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
                 channelData[sample] = delayed * gainLinear;
             }
         }
+    }
+
+    // Filter state that has overflowed never recovers on its own: drop it and
+    // this chunk. reset() does not allocate.
+    if (detectorOverflowed)
+    {
+        reset();
+        block.clear();
     }
 }
