@@ -16,7 +16,7 @@
 - Visual Studio 2022 (or the standalone [Build Tools for Visual Studio 2022](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022)), with the "Desktop development with C++" workload
 - CMake ≥ 3.24 (bundled with recent Visual Studio installs, or install separately)
 
-JUCE 8.0.14 and Catch2 v3 are fetched automatically via [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) — no manual JUCE checkout is required.
+JUCE 8.0.18-security and Catch2 v3 are fetched automatically via [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) — no manual JUCE checkout is required.
 
 ## Configure, build, test
 
