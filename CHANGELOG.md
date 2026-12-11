@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timing only; no change to the processed sound. (#58)
 - A saved state with a `nan` or `inf` parameter value now loads that parameter at its default
   instead of passing the value to the gate. No sound change for valid states. (#58)
+- `reset()` no longer writes the gain-reduction history's read index, which belongs to the
+  consumer thread. Nothing reads the history yet; no sound change. (#58)
 
 ### Security
 
