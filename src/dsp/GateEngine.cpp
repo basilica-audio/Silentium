@@ -5,6 +5,21 @@
 #include <cmath>
 #include <limits>
 
+namespace
+{
+    // The shared guard works on AudioBuffer; wrap one channel at a time, which
+    // refers to the block's memory without allocating.
+    void scrubBlock (juce::dsp::AudioBlock<float> block) noexcept
+    {
+        for (size_t channel = 0; channel < block.getNumChannels(); ++channel)
+        {
+            auto* data = block.getChannelPointer (channel);
+            juce::AudioBuffer<float> view (&data, 1, static_cast<int> (block.getNumSamples()));
+            basilica::scrubNonFinite (view);
+        }
+    }
+}
+
 GateEngine::GateEngine() = default;
 
 float GateEngine::clampBelowNyquist (float frequencyHz, double rate) noexcept
@@ -158,6 +173,7 @@ void GateEngine::reset()
     {
         targetDelaySamples = requestedDelaySamples;
         lookaheadDelay.setDelay (static_cast<float> (targetDelaySamples));
+        openingRamp.setWindowSamples (targetDelaySamples);
         latencySamples.store (targetDelaySamples, std::memory_order_relaxed);
     }
 
@@ -353,7 +369,7 @@ void GateEngine::process (juce::dsp::AudioBlock<float>& block,
         const auto chunkLength = juce::jmin (chunkLimit, requestedSamples - offset);
         auto chunkBlock = block.getSubBlock (offset, chunkLength);
 
-        NonFiniteGuard::sanitise (chunkBlock);
+        scrubBlock (chunkBlock);
 
         if (sidechainUsable)
         {
@@ -406,7 +422,7 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block,
     }
 
     // The external sidechain is read-only, so it is sanitised in the copy.
-    NonFiniteGuard::sanitise (detectionSub);
+    scrubBlock (detectionSub);
 
     // v0.4.0 SC Slope: the 24 dB/oct chain filters the same *unfiltered*
     // detection input, independently, so it must be copied off before the

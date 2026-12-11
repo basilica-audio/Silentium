@@ -376,3 +376,45 @@ TEST_CASE ("Crossfading between in-phase taps keeps the level", "[latency][looka
     CHECK (result.highestPeak < 0.5f * 1.12f);       // +1 dB
     CHECK (result.lowestPeriodPeak > 0.5f * 0.89f);  // -1 dB
 }
+
+TEST_CASE ("reset() applies a pending Lookahead request like a fresh prepare()", "[latency][lookahead]")
+{
+    juce::dsp::ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 2048;
+    spec.numChannels = 2;
+
+    GateEngine moved;
+    moved.setSmoothOpen (true);
+    moved.setLookaheadMs (5.0f);
+    moved.prepare (spec);
+    moved.setLookaheadMs (8.0f);  // starts a crossfade
+    moved.setLookaheadMs (10.0f); // waits for it
+    moved.reset();
+
+    GateEngine fresh;
+    fresh.setSmoothOpen (true);
+    fresh.setLookaheadMs (10.0f);
+    fresh.prepare (spec);
+
+    CHECK (moved.getLatencySamples() == fresh.getLatencySamples());
+
+    juce::AudioBuffer<float> movedBuffer (2, 2048);
+    juce::AudioBuffer<float> freshBuffer (2, 2048);
+    TestHelpers::fillWithSine (movedBuffer, 48000.0, 500.0, 0.5f, 0);
+    freshBuffer.makeCopyOf (movedBuffer);
+
+    juce::dsp::AudioBlock<float> movedBlock (movedBuffer);
+    juce::dsp::AudioBlock<float> freshBlock (freshBuffer);
+    moved.process (movedBlock);
+    fresh.process (freshBlock);
+
+    auto largestDifference = 0.0f;
+
+    for (int channel = 0; channel < 2; ++channel)
+        for (int i = 0; i < 2048; ++i)
+            largestDifference = std::max (largestDifference,
+                                          std::abs (movedBuffer.getSample (channel, i) - freshBuffer.getSample (channel, i)));
+
+    CHECK (largestDifference < 1.0e-6f);
+}
