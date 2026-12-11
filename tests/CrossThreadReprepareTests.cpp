@@ -139,7 +139,7 @@ TEST_CASE ("Concurrent prepareToPlay and automation-driven live Lookahead reprep
     // DAWs typically deliver automation from the audio thread). Each
     // setValueNotifyingHost() call is picked up by the next processBlock()'s
     // applyParametersToEngine(), which drives GateEngine's live-lookahead
-    // crossfade path (GateEngine::setLookaheadMs()/beginDelayCrossfadeTo()) -
+    // crossfade path (GateEngine::setLookaheadMs()/startPendingDelayCrossfade()) -
     // the audio-thread side of exactly the hand-off timerCallback() then has
     // to publish to the host from the message thread.
     std::thread automationThread ([&]

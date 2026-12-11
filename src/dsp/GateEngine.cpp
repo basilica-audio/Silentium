@@ -81,13 +81,14 @@ void GateEngine::prepare (const juce::dsp::ProcessSpec& spec)
 
     // prepare() is structural: it snaps the delay to the current Lookahead
     // rather than crossfading to it, and cancels any transition that was in
-    // flight. (Live moves go through setLookaheadMs()/beginDelayCrossfadeTo()
+    // flight. (Live moves go through setLookaheadMs()/startPendingDelayCrossfade()
     // instead - see getLatencySamples().)
     const auto preparedDelaySamples = computeLookaheadSamples();
 
     latencySamples.store (preparedDelaySamples, std::memory_order_relaxed);
     previousDelaySamples = preparedDelaySamples;
     targetDelaySamples = preparedDelaySamples;
+    requestedDelaySamples = preparedDelaySamples;
     delayCrossfade.reset (sampleRate, delayCrossfadeSeconds);
     delayCrossfade.setCurrentAndTargetValue (1.0f);
 
@@ -151,6 +152,15 @@ void GateEngine::reset()
     appliedGainDb = lastRangeDb;
 
     delayCrossfade.setCurrentAndTargetValue (1.0f);
+
+    // A request still waiting for the running crossfade takes effect now.
+    if (targetDelaySamples != requestedDelaySamples)
+    {
+        targetDelaySamples = requestedDelaySamples;
+        lookaheadDelay.setDelay (static_cast<float> (targetDelaySamples));
+        latencySamples.store (targetDelaySamples, std::memory_order_relaxed);
+    }
+
     previousDelaySamples = targetDelaySamples;
 
     blockMinGainDb = lastRangeDb;
@@ -203,18 +213,21 @@ void GateEngine::setLookaheadMs (float newLookaheadMs)
     // sample rate to convert with and no delay line to read from, so the new
     // value is simply remembered and prepare() will pick it up.
     if (preparedBlockSize > 0)
-        beginDelayCrossfadeTo (computeLookaheadSamples());
+    {
+        requestedDelaySamples = computeLookaheadSamples();
+        startPendingDelayCrossfade();
+    }
 }
 
-void GateEngine::beginDelayCrossfadeTo (int newDelaySamples)
+void GateEngine::startPendingDelayCrossfade()
 {
-    if (newDelaySamples == targetDelaySamples)
+    // A running crossfade is never restarted: that would jump from the blend
+    // back to one tap. The newest request starts once it has finished.
+    if (delayCrossfade.isSmoothing() || requestedDelaySamples == targetDelaySamples)
         return;
 
-    // A change arriving while a transition is still in flight snaps that
-    // transition to its destination first, rather than trying to blend three
-    // taps. Bounded worst case under fast automation, and the following
-    // crossfade still covers the new move.
+    const auto newDelaySamples = requestedDelaySamples;
+
     previousDelaySamples = targetDelaySamples;
     targetDelaySamples = newDelaySamples;
 
@@ -737,15 +750,17 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block,
         const auto gainLinear = juce::Decibels::decibelsToGain (appliedGainDb, minusInfinityDb);
         const auto detectionChannelCount = detectionSub.getNumChannels();
 
-        // F6 live lookahead: while a delay change is in flight, read both the
-        // outgoing and incoming taps and blend them equal-power (the two taps
-        // are effectively decorrelated, so a linear fade would dip). Parked at
-        // 1 - the overwhelmingly common case - this collapses to the single
-        // v0.3.x tap read, with no extra work and no arithmetic applied.
+        // F6 live lookahead: while a delay change is in flight, blend the
+        // outgoing and incoming taps. Both read the same signal a few ms
+        // apart, so they are correlated and the blend is linear (equal gain):
+        // an equal-power blend adds up to +3 dB when they are in phase. Parked
+        // at 1 this is the single-tap read.
+        startPendingDelayCrossfade();
+
         const auto delayWeight = delayCrossfade.getNextValue();
         const auto crossfadingDelay = delayWeight < 1.0f;
-        const auto outgoingTapGain = crossfadingDelay ? std::sqrt (1.0f - delayWeight) : 0.0f;
-        const auto incomingTapGain = crossfadingDelay ? std::sqrt (delayWeight) : 1.0f;
+        const auto outgoingTapGain = crossfadingDelay ? 1.0f - delayWeight : 0.0f;
+        const auto incomingTapGain = crossfadingDelay ? delayWeight : 1.0f;
 
         for (size_t channel = 0; channel < numChannelsToProcess; ++channel)
         {

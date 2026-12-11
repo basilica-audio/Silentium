@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Moving Lookahead during playback now blends the old and new delay linearly and finishes one
+  10 ms blend before starting the next. This removes the up to +3 dB bump per move and the
+  steps while dragging or automating the control. **Sound-changing only while Lookahead is
+  moving**; a static setting renders as before. (#58)
+
 ### Fixed
 
 - A single NaN or Inf sample on the main input or the external sidechain no longer latches in

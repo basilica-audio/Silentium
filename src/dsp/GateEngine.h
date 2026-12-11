@@ -203,7 +203,7 @@ public:
     // structural: a change only took effect on the next prepare(), because
     // there was no safe way to keep the reported latency consistent with the
     // applied delay. Now setLookaheadMs() moves the delay immediately, via an
-    // equal-power crossfade between the old and new taps (both always inside
+    // linear crossfade between the old and new taps (both always inside
     // the delay line's fixed capacity, so no allocation), and publishes the
     // new value here. The owning processor polls this from the message thread
     // and calls setLatencySamples() there - never from the audio thread. See
@@ -539,7 +539,11 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> delayCrossfade;
     static constexpr double delayCrossfadeSeconds = 0.010;
 
-    void beginDelayCrossfadeTo (int newDelaySamples);
+    // The newest Lookahead asked for; becomes the target once no crossfade is
+    // running.
+    int requestedDelaySamples = 0;
+
+    void startPendingDelayCrossfade();
 
     std::atomic<int> latencySamples { 0 };
 
