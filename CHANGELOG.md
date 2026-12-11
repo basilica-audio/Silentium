@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **JUCE bumped from 8.0.14 to 8.0.18-security.** The four upstream releases since 8.0.14 are
+  security patches for code paths that receive untrusted bytes here: the host's state chunk
+  (`setStateInformation` -> XML / ValueTree parsing, now depth- and size-limited), preset JSON
+  (nesting limit), invalid input from VST3 and AU hosts. No API this plugin uses
+  changed. Verified by the full test suite and by pluginval strictness 10 (VST3 + AU, arm64 and
+  the thinned x86_64 slice) and `auval -strict` in CI. Catch2 moves from v3.15.2 to v3.16.1 in
+  the same change (test-only dependency).
+
 ### Added
 
 - **A factory-preset headroom gate** (`tests/PresetHeadroomTests.cpp`). Every shipped factory

@@ -95,7 +95,7 @@ auval -a
 
 ## Building from source
 
-Requires JUCE 8.0.14, C++20, and CMake ≥ 3.24. See [`docs/building.md`](docs/building.md) for full prerequisites and step-by-step build/test commands for macOS and Windows.
+Requires JUCE 8.0.18-security, C++20, and CMake ≥ 3.24. See [`docs/building.md`](docs/building.md) for full prerequisites and step-by-step build/test commands for macOS and Windows.
 
 ```sh
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
