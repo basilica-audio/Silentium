@@ -761,3 +761,26 @@ TEST_CASE ("Telemetry: the history ring is FIFO and refuses to clobber unread en
         CHECK (history.push ({ 999999, -1.0f }));
     }
 }
+
+// SILENTIUM-07: reset() is a producer-side call and must leave unread history
+// (the consumer's read index) alone.
+TEST_CASE ("Telemetry: reset() does not touch the consumer side of the history ring", "[dsp][telemetry]")
+{
+    SilentiumAudioProcessor processor;
+    processor.prepareToPlay (48000.0, 512);
+
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    buffer.clear();
+    processor.processBlock (buffer, midi);
+
+    auto& history = processor.getGainReductionHistory();
+    const auto unread = history.getNumReady();
+    REQUIRE (unread == 512 / GateEngine::telemetryIntervalSamples);
+
+    processor.reset();
+    CHECK (history.getNumReady() == unread);
+
+    history.clear();
+    CHECK (history.getNumReady() == 0);
+}

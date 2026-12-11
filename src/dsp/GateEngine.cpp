@@ -157,8 +157,8 @@ void GateEngine::reset()
     blockMaxGainDb = lastRangeDb;
     telemetryRunningMinDb = 0.0f;
     telemetryCounter = 0;
-    telemetrySampleTime = 0;
-    gainReductionHistory.clear();
+    // The history ring and its sample clock are left alone: reset() runs on the
+    // producer side, which must not move the consumer's read index.
 
     // Park the opening smoother settled at the same value, so it too starts
     // from "fully closed" rather than from whatever the previous session left

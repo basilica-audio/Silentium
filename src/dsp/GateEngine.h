@@ -293,10 +293,10 @@ public:
             return (write - read + capacity) & mask;
         }
 
+        // Discards everything unread. Consumer side only, like pop().
         void clear() noexcept
         {
-            readIndex.store (0, std::memory_order_relaxed);
-            writeIndex.store (0, std::memory_order_relaxed);
+            readIndex.store (writeIndex.load (std::memory_order_acquire), std::memory_order_release);
         }
 
     private:
