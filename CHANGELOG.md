@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A single NaN or Inf sample on the main input or the external sidechain no longer latches in
+  the detector and leaves the gate stuck closed (or, with Duck, stuck open) until the host
+  resets the plugin. Non-finite samples are replaced with silence; if very large finite input
+  overflows the detector filters, the engine resets itself and mutes that block. Does not
+  change the sound for finite input at any setting. (#57)
+
 ### Security
 
 - **JUCE bumped from 8.0.14 to 8.0.18-security.** The four upstream releases since 8.0.14 are

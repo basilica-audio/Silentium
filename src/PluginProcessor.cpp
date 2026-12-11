@@ -327,8 +327,14 @@ void SilentiumAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const auto numSamples = mainBuffer.getNumSamples();
 
     if (numSamples > 0 && mainBuffer.getNumChannels() > 0)
-        meterInputLevelDb.store (juce::Decibels::gainToDecibels (mainBuffer.getMagnitude (0, numSamples), -100.0f),
-                                 std::memory_order_relaxed);
+    {
+        // The meter reads the input before the engine sanitises it, and a
+        // non-finite level would stick in the needle's smoothing.
+        const auto levelDb = juce::Decibels::gainToDecibels (mainBuffer.getMagnitude (0, numSamples), -100.0f);
+
+        if (std::isfinite (levelDb))
+            meterInputLevelDb.store (levelDb, std::memory_order_relaxed);
+    }
 
     engine.process (mainBlock, sidechainBlockPtr);
 
