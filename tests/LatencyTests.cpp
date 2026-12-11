@@ -190,7 +190,7 @@ TEST_CASE ("Lookahead applies live, and the host is told from the message thread
         juce::AudioBuffer<float> buffer (2, 4096);
         juce::MidiBuffer midi;
 
-        // Run enough audio for the equal-power tap crossfade to complete
+        // Run enough audio for the tap crossfade to complete
         // (10 ms) before measuring where the impulse lands.
         for (int b = 0; b < 4; ++b)
         {
@@ -290,4 +290,131 @@ TEST_CASE ("Lookahead applies live, and the host is told from the message thread
         INFO ("largest sample-to-sample step through the tap crossfade: " << largestStep);
         CHECK (largestStep < 0.2f);
     }
+}
+
+namespace
+{
+    struct LookaheadSweepResult
+    {
+        float largestStep = 0.0f;
+        float lowestPeriodPeak = 1.0f;
+        float highestPeak = 0.0f;
+    };
+
+    // A 500 Hz tone at 0.5 through a gate that never attenuates (Range 0 dB),
+    // with Lookahead set to the next entry of `moves` before each block.
+    LookaheadSweepResult sweepLookahead (const std::vector<float>& moves, int blockSize)
+    {
+        SilentiumAudioProcessor processor;
+        setParam (processor, ParamIDs::range, 0.0f);
+        setParam (processor, ParamIDs::lookahead, 5.0f);
+        processor.prepareToPlay (48000.0, blockSize);
+
+        juce::AudioBuffer<float> buffer (2, blockSize);
+        juce::MidiBuffer midi;
+        juce::int64 sampleIndex = 0;
+        LookaheadSweepResult result;
+        auto previous = 0.0f;
+        auto periodPeak = 0.0f;
+        const int settleBlocks = 2048 / blockSize;
+        const auto totalBlocks = settleBlocks + static_cast<int> (moves.size()) + settleBlocks;
+
+        for (int b = 0; b < totalBlocks; ++b)
+        {
+            const auto move = b - settleBlocks;
+
+            if (move >= 0 && move < static_cast<int> (moves.size()))
+                setParam (processor, ParamIDs::lookahead, moves[static_cast<size_t> (move)]);
+
+            TestHelpers::fillWithSine (buffer, 48000.0, 500.0, 0.5f, sampleIndex);
+            processor.processBlock (buffer, midi);
+
+            for (int i = 0; i < blockSize; ++i, ++sampleIndex)
+            {
+                const auto value = buffer.getSample (0, i);
+
+                if (b >= settleBlocks)
+                {
+                    result.largestStep = std::max (result.largestStep, std::abs (value - previous));
+                    result.highestPeak = std::max (result.highestPeak, std::abs (value));
+                    periodPeak = std::max (periodPeak, std::abs (value));
+
+                    if (sampleIndex % 96 == 95) // one period of 500 Hz
+                    {
+                        result.lowestPeriodPeak = std::min (result.lowestPeriodPeak, periodPeak);
+                        periodPeak = 0.0f;
+                    }
+                }
+
+                previous = value;
+            }
+        }
+
+        return result;
+    }
+}
+
+TEST_CASE ("Lookahead moves arriving mid-crossfade do not step the output", "[latency][lookahead]")
+{
+    // 1 ms is half a period of the tone; 128 samples is shorter than the fade.
+    std::vector<float> moves;
+
+    for (int ms = 6; ms <= 15; ++ms)
+        moves.push_back (static_cast<float> (ms));
+
+    const auto result = sweepLookahead (moves, 128);
+
+    // The tone itself steps by at most 0.033 per sample.
+    CHECK (result.largestStep < 0.1f);
+}
+
+TEST_CASE ("Crossfading between in-phase taps keeps the level", "[latency][lookahead]")
+{
+    // 5 -> 11 ms is three whole periods of the tone.
+    const auto result = sweepLookahead ({ 11.0f }, 512);
+
+    CHECK (result.highestPeak < 0.5f * 1.12f);       // +1 dB
+    CHECK (result.lowestPeriodPeak > 0.5f * 0.89f);  // -1 dB
+}
+
+TEST_CASE ("reset() applies a pending Lookahead request like a fresh prepare()", "[latency][lookahead]")
+{
+    juce::dsp::ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 2048;
+    spec.numChannels = 2;
+
+    GateEngine moved;
+    moved.setSmoothOpen (true);
+    moved.setLookaheadMs (5.0f);
+    moved.prepare (spec);
+    moved.setLookaheadMs (8.0f);  // starts a crossfade
+    moved.setLookaheadMs (10.0f); // waits for it
+    moved.reset();
+
+    GateEngine fresh;
+    fresh.setSmoothOpen (true);
+    fresh.setLookaheadMs (10.0f);
+    fresh.prepare (spec);
+
+    CHECK (moved.getLatencySamples() == fresh.getLatencySamples());
+
+    juce::AudioBuffer<float> movedBuffer (2, 2048);
+    juce::AudioBuffer<float> freshBuffer (2, 2048);
+    TestHelpers::fillWithSine (movedBuffer, 48000.0, 500.0, 0.5f, 0);
+    freshBuffer.makeCopyOf (movedBuffer);
+
+    juce::dsp::AudioBlock<float> movedBlock (movedBuffer);
+    juce::dsp::AudioBlock<float> freshBlock (freshBuffer);
+    moved.process (movedBlock);
+    fresh.process (freshBlock);
+
+    auto largestDifference = 0.0f;
+
+    for (int channel = 0; channel < 2; ++channel)
+        for (int i = 0; i < 2048; ++i)
+            largestDifference = std::max (largestDifference,
+                                          std::abs (movedBuffer.getSample (channel, i) - freshBuffer.getSample (channel, i)));
+
+    CHECK (largestDifference < 1.0e-6f);
 }

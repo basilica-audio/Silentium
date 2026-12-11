@@ -107,7 +107,13 @@ public:
     // remaining detection channels. Any other case (null, zero channels,
     // mismatched sample count) falls back to the normal self-detection
     // behaviour.
-    void process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock = nullptr);
+    //
+    // With `bypassed` the output is the input delayed by the applied lookahead,
+    // at unity gain. Detector, gate and delay line keep running, so latency
+    // stays as reported and leaving bypass replays no stale audio.
+    void process (juce::dsp::AudioBlock<float>& block,
+                  const juce::dsp::AudioBlock<float>* sidechainBlock = nullptr,
+                  bool bypassed = false);
 
     // Parameter setters, in real units (dB, ms, Hz). Safe to call every block
     // from the audio thread - no allocation/locks. Range and SC HPF are
@@ -197,7 +203,7 @@ public:
     // structural: a change only took effect on the next prepare(), because
     // there was no safe way to keep the reported latency consistent with the
     // applied delay. Now setLookaheadMs() moves the delay immediately, via an
-    // equal-power crossfade between the old and new taps (both always inside
+    // linear crossfade between the old and new taps (both always inside
     // the delay line's fixed capacity, so no allocation), and publishes the
     // new value here. The owning processor polls this from the message thread
     // and calls setLatencySamples() there - never from the audio thread. See
@@ -287,10 +293,10 @@ public:
             return (write - read + capacity) & mask;
         }
 
+        // Discards everything unread. Consumer side only, like pop().
         void clear() noexcept
         {
-            readIndex.store (0, std::memory_order_relaxed);
-            writeIndex.store (0, std::memory_order_relaxed);
+            readIndex.store (writeIndex.load (std::memory_order_acquire), std::memory_order_release);
         }
 
     private:
@@ -389,7 +395,9 @@ private:
     // so this is the only place that indexes into detectionBuffer/
     // monoEnvelopeBuffer (see issue #12). Body unchanged from process()
     // itself prior to that fix.
-    void processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock);
+    void processChunk (juce::dsp::AudioBlock<float>& block,
+                       const juce::dsp::AudioBlock<float>* sidechainBlock,
+                       bool bypassed);
 
     double sampleRate = 44100.0;
     juce::uint32 numChannels = 2;
@@ -531,7 +539,11 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> delayCrossfade;
     static constexpr double delayCrossfadeSeconds = 0.010;
 
-    void beginDelayCrossfadeTo (int newDelaySamples);
+    // The newest Lookahead asked for; becomes the target once no crossfade is
+    // running.
+    int requestedDelaySamples = 0;
+
+    void startPendingDelayCrossfade();
 
     std::atomic<int> latencySamples { 0 };
 

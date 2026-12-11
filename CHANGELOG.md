@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Moving Lookahead during playback now blends the old and new delay linearly and finishes one
+  10 ms blend before starting the next. This removes the up to +3 dB bump per move and the
+  steps while dragging or automating the control. **Sound-changing only while Lookahead is
+  moving**; a static setting renders as before. **Needs a listening sign-off before release.**
+  (#58)
+
 ### Fixed
 
 - A single NaN or Inf sample on the main input or the external sidechain no longer latches in
@@ -14,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resets the plugin. Non-finite samples are replaced with silence; if very large finite input
   overflows the detector filters, the engine resets itself and mutes that block. Does not
   change the sound for finite input at any setting. (#57)
+- Host bypass now delays the dry signal by the reported lookahead latency, so a bypassed track
+  stays aligned and un-bypassing no longer replays stale audio. Changes the bypassed signal's
+  timing only; no change to the processed sound. (#58)
+- A saved state with a `nan` or `inf` parameter value now loads that parameter at its default
+  instead of passing the value to the gate. No sound change for valid states. (#58)
+- `reset()` no longer writes the gain-reduction history's read index, which belongs to the
+  consumer thread. Nothing reads the history yet; no sound change. (#58)
 
 ### Security
 

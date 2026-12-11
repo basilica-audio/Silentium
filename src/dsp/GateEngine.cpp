@@ -5,6 +5,21 @@
 #include <cmath>
 #include <limits>
 
+namespace
+{
+    // The shared guard works on AudioBuffer; wrap one channel at a time, which
+    // refers to the block's memory without allocating.
+    void scrubBlock (juce::dsp::AudioBlock<float> block) noexcept
+    {
+        for (size_t channel = 0; channel < block.getNumChannels(); ++channel)
+        {
+            auto* data = block.getChannelPointer (channel);
+            juce::AudioBuffer<float> view (&data, 1, static_cast<int> (block.getNumSamples()));
+            basilica::scrubNonFinite (view);
+        }
+    }
+}
+
 GateEngine::GateEngine() = default;
 
 float GateEngine::clampBelowNyquist (float frequencyHz, double rate) noexcept
@@ -81,13 +96,14 @@ void GateEngine::prepare (const juce::dsp::ProcessSpec& spec)
 
     // prepare() is structural: it snaps the delay to the current Lookahead
     // rather than crossfading to it, and cancels any transition that was in
-    // flight. (Live moves go through setLookaheadMs()/beginDelayCrossfadeTo()
+    // flight. (Live moves go through setLookaheadMs()/startPendingDelayCrossfade()
     // instead - see getLatencySamples().)
     const auto preparedDelaySamples = computeLookaheadSamples();
 
     latencySamples.store (preparedDelaySamples, std::memory_order_relaxed);
     previousDelaySamples = preparedDelaySamples;
     targetDelaySamples = preparedDelaySamples;
+    requestedDelaySamples = preparedDelaySamples;
     delayCrossfade.reset (sampleRate, delayCrossfadeSeconds);
     delayCrossfade.setCurrentAndTargetValue (1.0f);
 
@@ -151,14 +167,24 @@ void GateEngine::reset()
     appliedGainDb = lastRangeDb;
 
     delayCrossfade.setCurrentAndTargetValue (1.0f);
+
+    // A request still waiting for the running crossfade takes effect now.
+    if (targetDelaySamples != requestedDelaySamples)
+    {
+        targetDelaySamples = requestedDelaySamples;
+        lookaheadDelay.setDelay (static_cast<float> (targetDelaySamples));
+        openingRamp.setWindowSamples (targetDelaySamples);
+        latencySamples.store (targetDelaySamples, std::memory_order_relaxed);
+    }
+
     previousDelaySamples = targetDelaySamples;
 
     blockMinGainDb = lastRangeDb;
     blockMaxGainDb = lastRangeDb;
     telemetryRunningMinDb = 0.0f;
     telemetryCounter = 0;
-    telemetrySampleTime = 0;
-    gainReductionHistory.clear();
+    // The history ring and its sample clock are left alone: reset() runs on the
+    // producer side, which must not move the consumer's read index.
 
     // Park the opening smoother settled at the same value, so it too starts
     // from "fully closed" rather than from whatever the previous session left
@@ -203,18 +229,21 @@ void GateEngine::setLookaheadMs (float newLookaheadMs)
     // sample rate to convert with and no delay line to read from, so the new
     // value is simply remembered and prepare() will pick it up.
     if (preparedBlockSize > 0)
-        beginDelayCrossfadeTo (computeLookaheadSamples());
+    {
+        requestedDelaySamples = computeLookaheadSamples();
+        startPendingDelayCrossfade();
+    }
 }
 
-void GateEngine::beginDelayCrossfadeTo (int newDelaySamples)
+void GateEngine::startPendingDelayCrossfade()
 {
-    if (newDelaySamples == targetDelaySamples)
+    // A running crossfade is never restarted: that would jump from the blend
+    // back to one tap. The newest request starts once it has finished.
+    if (delayCrossfade.isSmoothing() || requestedDelaySamples == targetDelaySamples)
         return;
 
-    // A change arriving while a transition is still in flight snaps that
-    // transition to its destination first, rather than trying to blend three
-    // taps. Bounded worst case under fast automation, and the following
-    // crossfade still covers the new move.
+    const auto newDelaySamples = requestedDelaySamples;
+
     previousDelaySamples = targetDelaySamples;
     targetDelaySamples = newDelaySamples;
 
@@ -294,7 +323,9 @@ void GateEngine::setReleaseShapeLinear (bool shouldUseLinearRelease)
     useLinearReleaseShape = shouldUseLinearRelease;
 }
 
-void GateEngine::process (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock)
+void GateEngine::process (juce::dsp::AudioBlock<float>& block,
+                          const juce::dsp::AudioBlock<float>* sidechainBlock,
+                          bool bypassed)
 {
     const auto requestedSamples = block.getNumSamples();
 
@@ -338,21 +369,23 @@ void GateEngine::process (juce::dsp::AudioBlock<float>& block, const juce::dsp::
         const auto chunkLength = juce::jmin (chunkLimit, requestedSamples - offset);
         auto chunkBlock = block.getSubBlock (offset, chunkLength);
 
-        NonFiniteGuard::sanitise (chunkBlock);
+        scrubBlock (chunkBlock);
 
         if (sidechainUsable)
         {
             auto sidechainChunk = sidechainBlock->getSubBlock (offset, chunkLength);
-            processChunk (chunkBlock, &sidechainChunk);
+            processChunk (chunkBlock, &sidechainChunk, bypassed);
         }
         else
         {
-            processChunk (chunkBlock, nullptr);
+            processChunk (chunkBlock, nullptr, bypassed);
         }
     }
 }
 
-void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::dsp::AudioBlock<float>* sidechainBlock)
+void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block,
+                               const juce::dsp::AudioBlock<float>* sidechainBlock,
+                               bool bypassed)
 {
     const auto numSamples = block.getNumSamples();
 
@@ -389,7 +422,7 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
     }
 
     // The external sidechain is read-only, so it is sanitised in the copy.
-    NonFiniteGuard::sanitise (detectionSub);
+    scrubBlock (detectionSub);
 
     // v0.4.0 SC Slope: the 24 dB/oct chain filters the same *unfiltered*
     // detection input, independently, so it must be copied off before the
@@ -733,15 +766,17 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
         const auto gainLinear = juce::Decibels::decibelsToGain (appliedGainDb, minusInfinityDb);
         const auto detectionChannelCount = detectionSub.getNumChannels();
 
-        // F6 live lookahead: while a delay change is in flight, read both the
-        // outgoing and incoming taps and blend them equal-power (the two taps
-        // are effectively decorrelated, so a linear fade would dip). Parked at
-        // 1 - the overwhelmingly common case - this collapses to the single
-        // v0.3.x tap read, with no extra work and no arithmetic applied.
+        // F6 live lookahead: while a delay change is in flight, blend the
+        // outgoing and incoming taps. Both read the same signal a few ms
+        // apart, so they are correlated and the blend is linear (equal gain):
+        // an equal-power blend adds up to +3 dB when they are in phase. Parked
+        // at 1 this is the single-tap read.
+        startPendingDelayCrossfade();
+
         const auto delayWeight = delayCrossfade.getNextValue();
         const auto crossfadingDelay = delayWeight < 1.0f;
-        const auto outgoingTapGain = crossfadingDelay ? std::sqrt (1.0f - delayWeight) : 0.0f;
-        const auto incomingTapGain = crossfadingDelay ? std::sqrt (delayWeight) : 1.0f;
+        const auto outgoingTapGain = crossfadingDelay ? 1.0f - delayWeight : 0.0f;
+        const auto incomingTapGain = crossfadingDelay ? delayWeight : 1.0f;
 
         for (size_t channel = 0; channel < numChannelsToProcess; ++channel)
         {
@@ -765,7 +800,11 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
                 delayed = lookaheadDelay.popSample (static_cast<int> (channel));
             }
 
-            if (listenMode)
+            if (bypassed)
+            {
+                channelData[sample] = delayed;
+            }
+            else if (listenMode)
             {
                 // Listen bypasses the gain computer entirely: audition
                 // exactly what the detector hears (post SC HPF, pre
@@ -789,6 +828,10 @@ void GateEngine::processChunk (juce::dsp::AudioBlock<float>& block, const juce::
     if (detectorOverflowed)
     {
         reset();
-        block.clear();
+
+        // In bypass the block holds the dry signal, which the detector does
+        // not touch.
+        if (! bypassed)
+            block.clear();
     }
 }
