@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The plugin's 25 ms latency-poll timer no longer lives in the processor itself. Hosts such as
+  the AU wrapper delete the processor on any thread without the MessageManagerLock, so an
+  in-flight timer callback could run against a half-destroyed processor. The timer now sits in
+  a small heap object that the destructor detaches first and that is stopped and deleted on the
+  message thread. No audio-thread change and no sound change. (#60)
 - A single NaN or Inf sample on the main input or the external sidechain no longer latches in
   the detector and leaves the gate stuck closed (or, with Duck, stuck open) until the host
   resets the plugin. Non-finite samples are replaced with silence; if very large finite input

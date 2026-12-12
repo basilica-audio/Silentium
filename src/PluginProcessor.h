@@ -6,14 +6,14 @@
 #include "dsp/GateEngine.h"
 #include "presets/PresetManager.h"
 
+#include <memory>
 #include <mutex>
 
 // Silentium: a tight lookahead noise gate with hysteresis, for silencing amp
 // hiss/hum between palm-muted chugs. Signal flow lives in GateEngine
 // (src/dsp) so it stays unit-testable independent of this AudioProcessor;
 // this class is just APVTS + host plumbing around it.
-class SilentiumAudioProcessor final : public juce::AudioProcessor,
-                                       private juce::Timer
+class SilentiumAudioProcessor final : public juce::AudioProcessor
 {
 public:
     SilentiumAudioProcessor();
@@ -96,7 +96,7 @@ public:
     GateEngine::GainReductionHistory& getGainReductionHistory() noexcept { return engine.getGainReductionHistory(); }
 
     // How often the message thread checks whether the engine's applied
-    // lookahead delay has moved (see timerCallback()). Comfortably inside the
+    // lookahead delay has moved (see publishEngineLatency()). Comfortably inside the
     // 100 ms bound the live-lookahead test asserts.
     static constexpr int latencyPollIntervalMs = 25;
 
@@ -115,8 +115,14 @@ public:
     static constexpr const char* stateVersionAttribute = "stateVersion";
     static constexpr int currentStateVersion = 2;
 
+    // Number of latency pollers (see LatencyPoller below) that are alive,
+    // including ones retired by a destroyed processor whose destruction is
+    // still queued for the message thread. Test observability only.
+    static int getLiveLatencyPollerCount() noexcept;
+
 private:
-    // Message-thread poll that publishes a live Lookahead change to the host.
+    // Message-thread poll that publishes a live Lookahead change to the host
+    // (LatencyPoller::timerCallback() -> publishEngineLatency()).
     //
     // The brief called for juce::AsyncUpdater here. That was changed
     // deliberately: AsyncUpdater::triggerAsyncUpdate() would have to be
@@ -136,7 +142,7 @@ private:
     // AsyncUpdater above closes the audio-thread-allocation hazard, but it
     // does NOT close the underlying cross-thread hazard that bug class is
     // really about: two unsynchronised entry points reaching
-    // message-thread-oriented host-notification state. timerCallback() is
+    // message-thread-oriented host-notification state. publishEngineLatency() is
     // always the real JUCE message thread (juce::Timer's own contract), but
     // prepareToPlay() is called by the host on WHATEVER thread it chooses -
     // the VST3/AU contract guarantees only that it is not the audio thread,
@@ -144,7 +150,7 @@ private:
     // AudioProcessor::setLatencySamples()/getLatencySamples() directly
     // (see prepareToPlay()). Both of those touch a plain, non-atomic int
     // inside juce::AudioProcessor with no internal synchronisation, so
-    // calling them concurrently from timerCallback() and a differently-
+    // calling them concurrently from publishEngineLatency() and a differently-
     // threaded prepareToPlay() is a genuine data race on JUCE's own state -
     // confirmed with ThreadSanitizer. latencyReportMutex below serialises
     // exactly those two entry points; it is never taken by processBlock()
@@ -152,7 +158,25 @@ private:
     // thread - the real-time guarantee above is unchanged.
     std::mutex latencyReportMutex;
 
-    void timerCallback() override;
+    // The former timerCallback() body: copies the engine's applied latency to
+    // the host. Only ever called by LatencyPoller on the message thread.
+    void publishEngineLatency();
+
+    // TIMER LIFETIME (SILENTIUM-06). The processor used to derive from
+    // juce::Timer. Hosts delete plugin instances on arbitrary threads and
+    // without the MessageManagerLock (JUCE 8.0.18 JuceAU::~JuceAU just does
+    // `juceFilter = nullptr`), and juce::Timer::stopTimer() from another
+    // thread "will return without waiting for the current [callback] to
+    // finish" (juce_Timer.h) - so a 25 ms callback already dispatched by the
+    // message thread could still run against a half-destroyed processor.
+    // The timer therefore lives in a separate heap object (defined in the
+    // .cpp) that only holds a mutex-guarded pointer back to the processor:
+    // the destructor severs that pointer first (blocking only for the
+    // duration of one in-flight callback body, never for the message
+    // thread), and the timer object itself is then stopped and deleted on
+    // the message thread (inline when already there, otherwise via
+    // MessageManager::callAsync). Nothing here is reachable from processBlock().
+    class LatencyPoller;
 
     GateEngine engine;
 
@@ -207,6 +231,10 @@ private:
     void applyParametersToEngine();
 
     void processInternal (juce::AudioBuffer<float>& buffer, bool bypassed);
+
+    // Declared last on purpose: destroyed first if the destructor body ever
+    // fails to retire it, so it can never outlive the members it polls.
+    std::unique_ptr<LatencyPoller> latencyPoller;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SilentiumAudioProcessor)
 };

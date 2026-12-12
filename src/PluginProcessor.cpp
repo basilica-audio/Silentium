@@ -57,7 +57,104 @@ namespace
             { BinaryData::expanderGlue_json, BinaryData::expanderGlue_jsonSize },
         };
     }
+
+    std::atomic<int> liveLatencyPollerCount { 0 };
 }
+
+//==============================================================================
+// Owns the 25 ms juce::Timer that publishes live Lookahead latency (SILENTIUM-06).
+//
+// Why this is not a Timer base of the processor (JUCE 8.0.18 sources):
+//  - juce_Timer.cpp TimerThread::callTimers() releases the timer-queue lock
+//    before invoking timer->timerCallback(), so Timer::stopTimer() on another
+//    thread cannot wait for, or cancel, a callback the message thread has
+//    already picked up (juce_Timer.h documents exactly this for stopTimer()).
+//  - juce_Timer.cpp ~Timer() asserts that a running timer is only destroyed
+//    on a thread holding the message-manager lock, and stopTimer() writes the
+//    plain int timerPeriodMs that the message thread reads.
+//  - JuceAU::~JuceAU (juce_audio_plugin_client_AU_1.mm) simply does
+//    `juceFilter = nullptr` - no MessageManagerLock, host-chosen thread.
+//
+// Lifetime contract:
+//  - the Timer is only ever stopped and destroyed on the message thread (or
+//    a thread holding the MessageManagerLock, or when no MessageManager
+//    exists, in which case no callback can run). A callback therefore can
+//    never overlap the Timer's own destruction.
+//  - the callback touches the processor only while holding ownerMutex and
+//    only if owner is non-null. retire() clears owner under that mutex, so
+//    after retire() returns no callback can reach the processor, and
+//    retire() blocks only for the length of one callback body (a mutex plus
+//    two int accesses and, rarely, setLatencySamples()) - never on the
+//    message thread, so it cannot deadlock against a host that is blocking it.
+//  - lock order is ownerMutex -> latencyReportMutex; nothing takes them in
+//    the opposite order. Neither is reachable from processBlock().
+class SilentiumAudioProcessor::LatencyPoller final : private juce::Timer
+{
+public:
+    explicit LatencyPoller (SilentiumAudioProcessor& ownerIn) : owner (&ownerIn)
+    {
+        ++liveLatencyPollerCount;
+
+        // Without a MessageManager (headless/offline host) no callback could
+        // ever be delivered and startTimer() would assert; prepareToPlay()
+        // still reports the latency in that case.
+        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+            startTimer (SilentiumAudioProcessor::latencyPollIntervalMs);
+    }
+
+    ~LatencyPoller() override
+    {
+        stopTimer();
+        --liveLatencyPollerCount;
+    }
+
+    // Called from ~SilentiumAudioProcessor() on whatever thread the host
+    // deletes the plugin on, before any processor member is destroyed.
+    static void retire (std::unique_ptr<LatencyPoller> poller)
+    {
+        if (poller == nullptr)
+            return;
+
+        poller->detach();
+
+        if (juce::MessageManager::getInstanceWithoutCreating() == nullptr
+            || juce::MessageManager::existsAndIsLockedByCurrentThread())
+            return; // poller is stopped and destroyed right here, safely
+
+        // Any other thread: hand the (now inert) Timer to the message thread,
+        // which stops and deletes it. The lambda captures a raw pointer on
+        // purpose: if the post fails (message manager shutting down) the
+        // lambda is destroyed unrun, and this thread cannot stop the Timer
+        // safely (stopTimer() off the message thread does not wait for a
+        // callback already dispatched, and a callback may still be running).
+        // Deleting it here could then be a use-after-free, so in that case
+        // the small, inert object is leaked deliberately at shutdown.
+        auto* raw = poller.release();
+
+        if (! juce::MessageManager::callAsync ([raw] { delete raw; }))
+        {
+            // Intentional leak: see above. It stays counted as live.
+        }
+    }
+
+private:
+    void detach()
+    {
+        const std::lock_guard<std::mutex> lock (ownerMutex);
+        owner = nullptr;
+    }
+
+    void timerCallback() override
+    {
+        const std::lock_guard<std::mutex> lock (ownerMutex);
+
+        if (owner != nullptr)
+            owner->publishEngineLatency();
+    }
+
+    std::mutex ownerMutex;
+    SilentiumAudioProcessor* owner = nullptr;
+};
 
 //==============================================================================
 SilentiumAudioProcessor::SilentiumAudioProcessor()
@@ -115,13 +212,21 @@ SilentiumAudioProcessor::SilentiumAudioProcessor()
     presetManager.applyStartupDefault();
 
     // v0.4.0 F6: publishes live Lookahead changes to the host from the
-    // message thread (see timerCallback()).
-    startTimer (latencyPollIntervalMs);
+    // message thread (see LatencyPoller / publishEngineLatency()).
+    latencyPoller = std::make_unique<LatencyPoller> (*this);
 }
 
 SilentiumAudioProcessor::~SilentiumAudioProcessor()
 {
-    stopTimer();
+    // Must run before any member is destroyed: severs the poller's pointer to
+    // this object (waiting out at most one in-flight callback body) and hands
+    // the Timer itself to the message thread for destruction.
+    LatencyPoller::retire (std::move (latencyPoller));
+}
+
+int SilentiumAudioProcessor::getLiveLatencyPollerCount() noexcept
+{
+    return liveLatencyPollerCount.load();
 }
 
 //==============================================================================
@@ -201,14 +306,14 @@ void SilentiumAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBl
     // docs/architecture.md). A live Lookahead change (v0.4.0 F6) is applied
     // by GateEngine immediately, crossfaded, on the audio thread - this call
     // just reports whatever GateEngine is applying right now (structural, at
-    // prepare time, or live) to the host; see timerCallback() for the
+    // prepare time, or live) to the host; see publishEngineLatency() for the
     // equivalent live hand-off.
     //
     // latencyReportMutex: this call - and the AudioProcessor::
     // getLatencySamples()/setLatencySamples() state it touches - can run
-    // concurrently with timerCallback()'s own use of the same JUCE state,
+    // concurrently with publishEngineLatency()'s own use of the same JUCE state,
     // since prepareToPlay() is called by the host on whatever thread it
-    // chooses while timerCallback() is always the real message thread. See
+    // chooses while publishEngineLatency() runs on the real message thread. See
     // the class-level comment on latencyReportMutex in PluginProcessor.h and
     // tests/CrossThreadReprepareTests.cpp.
     {
@@ -367,7 +472,7 @@ void SilentiumAudioProcessor::processInternal (juce::AudioBuffer<float>& buffer,
     meterGainReductionMaxDb.store (engine.getBlockMaxGainDb(), std::memory_order_relaxed);
 }
 
-void SilentiumAudioProcessor::timerCallback()
+void SilentiumAudioProcessor::publishEngineLatency()
 {
     // v0.4.0 F6. The engine moves its applied lookahead delay immediately
     // (crossfaded, on the audio thread) and publishes the new value; the host
