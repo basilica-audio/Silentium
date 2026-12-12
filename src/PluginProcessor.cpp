@@ -121,10 +121,20 @@ public:
             || juce::MessageManager::existsAndIsLockedByCurrentThread())
             return; // poller is stopped and destroyed right here, safely
 
-        // Any other thread: hand the (now inert) Timer to the message thread.
-        // If the post fails the message manager is shutting down and the
-        // message (and poller) is destroyed inside callAsync() instead.
-        juce::MessageManager::callAsync ([p = std::move (poller)] () mutable { p.reset(); });
+        // Any other thread: hand the (now inert) Timer to the message thread,
+        // which stops and deletes it. The lambda captures a raw pointer on
+        // purpose: if the post fails (message manager shutting down) the
+        // lambda is destroyed unrun, and this thread cannot stop the Timer
+        // safely (stopTimer() off the message thread does not wait for a
+        // callback already dispatched, and a callback may still be running).
+        // Deleting it here could then be a use-after-free, so in that case
+        // the small, inert object is leaked deliberately at shutdown.
+        auto* raw = poller.release();
+
+        if (! juce::MessageManager::callAsync ([raw] { delete raw; }))
+        {
+            // Intentional leak: see above. It stays counted as live.
+        }
     }
 
 private:
