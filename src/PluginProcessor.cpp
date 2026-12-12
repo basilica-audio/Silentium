@@ -5,6 +5,10 @@
 
 #include <BinaryData.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 namespace
 {
     // The small, Silentium-specific config surface PresetManager needs (see
@@ -59,6 +63,33 @@ namespace
     }
 
     std::atomic<int> liveLatencyPollerCount { 0 };
+    std::atomic<int> liveApvtsCount { 0 };
+
+    // Shared between the destroying thread and the message-thread task that
+    // deletes the APVTS (see ApvtsDeleter::operator()). All fields are guarded
+    // by `mutex`.
+    struct ApvtsHandoff
+    {
+        enum class State { pending, running, done, cancelled };
+
+        std::mutex mutex;
+        std::condition_variable condition;
+        State state = State::pending;
+    };
+
+    juce::AudioProcessorValueTreeState* makeApvts (juce::AudioProcessor& processor)
+    {
+        auto* state = new juce::AudioProcessorValueTreeState (processor, nullptr, "PARAMETERS",
+                                                              SilentiumAudioProcessor::createParameterLayout());
+        ++liveApvtsCount;
+        return state;
+    }
+
+    void deleteApvts (juce::AudioProcessorValueTreeState* state) noexcept
+    {
+        delete state;
+        --liveApvtsCount;
+    }
 }
 
 //==============================================================================
@@ -167,7 +198,8 @@ SilentiumAudioProcessor::SilentiumAudioProcessor()
                           // isBusesLayoutSupported() and processBlock() for how a
                           // disabled/unconnected sidechain falls back to self-detection.
                           .withInput ("Sidechain", juce::AudioChannelSet::stereo(), false)),
-      apvts (*this, nullptr, "PARAMETERS", createParameterLayout()),
+      apvtsOwner (makeApvts (*this)),
+      apvts (*apvtsOwner),
       presetManager (apvts, makePresetManagerConfig(), makeFactoryPresetAssets())
 {
     thresholdDb = apvts.getRawParameterValue (ParamIDs::threshold);
@@ -227,6 +259,114 @@ SilentiumAudioProcessor::~SilentiumAudioProcessor()
 int SilentiumAudioProcessor::getLiveLatencyPollerCount() noexcept
 {
     return liveLatencyPollerCount.load();
+}
+
+int SilentiumAudioProcessor::getLiveApvtsCount() noexcept
+{
+    return liveApvtsCount.load();
+}
+
+//==============================================================================
+// Destroys the APVTS on the message thread (issue #66).
+//
+// JUCE 8.0.18 facts this relies on (juce_AudioProcessorValueTreeState.cpp,
+// juce_Timer.cpp/.h, juce_MessageManager.cpp):
+//  - the APVTS constructor calls startTimerHz (10) and timerCallback()
+//    re-arms with startTimer() every time, so the timer never goes idle and
+//    there is nothing to quiesce;
+//  - ~APVTS() calls stopTimer(), which writes the plain int timerPeriodMs that
+//    the message thread's callback also writes via startTimer(), and "will
+//    return without waiting for the current [callback] to finish"
+//    (juce_Timer.h), so doing it on another thread is a data race and can
+//    overlap a dispatched callback;
+//  - Timer callbacks run on the message thread, so deleting the APVTS ON the
+//    message thread serialises it against every callback: after
+//    stopTimer() there, no further callback can start and none is running;
+//  - the parameters are owned by the AudioProcessor base class, and each
+//    ParameterAdapter removes itself from its parameter in ~APVTS(). The
+//    APVTS must therefore be destroyed before ~AudioProcessor(); deleting it
+//    after the processor (a plain fire-and-forget hand-off) would be a
+//    use-after-free. Hence this runs from a member's destructor and the
+//    destroying thread waits for the message thread to finish.
+//
+// Cases:
+//  1. Message thread, a thread holding the MessageManagerLock, or no
+//     MessageManager at all (no callback can ever be delivered): delete inline.
+//  2. Any other thread: post the deletion with callAsync() and wait for it,
+//     but only up to apvtsRetireTimeoutMs. The host may be blocking the message
+//     thread on this very thread, so an unbounded wait could deadlock.
+//       - completed in time (the normal case; the message thread is idle and
+//         answers within microseconds): done, no race;
+//       - the task has started but not finished: wait without a bound - it is
+//         running bounded code (~APVTS) on a live message thread and holds
+//         nothing this thread owns, and returning now would let the processor
+//         die under it;
+//       - the task never started before the deadline (message thread stalled
+//         or blocked): cancel it (it becomes a no-op) and delete here. This is
+//         exactly the pre-fix behaviour, accepted as a degraded mode: while the
+//         message thread is stalled it is not running our callback either, so
+//         the only residual exposure is the stopTimer() race if it resumes
+//         inside the APVTS callback at the same moment;
+//       - callAsync() fails (message queue shutting down): no callback will be
+//         delivered any more, delete inline.
+void SilentiumAudioProcessor::ApvtsDeleter::operator() (juce::AudioProcessorValueTreeState* state) const noexcept
+{
+    if (state == nullptr)
+        return;
+
+    auto* messageManager = juce::MessageManager::getInstanceWithoutCreating();
+
+    if (messageManager == nullptr || messageManager->currentThreadHasLockedMessageManager())
+    {
+        deleteApvts (state);
+        return;
+    }
+
+    auto handoff = std::make_shared<ApvtsHandoff>();
+
+    const bool posted = juce::MessageManager::callAsync ([handoff, state]
+    {
+        {
+            const std::lock_guard<std::mutex> lock (handoff->mutex);
+
+            if (handoff->state != ApvtsHandoff::State::pending)
+                return; // cancelled by a destroying thread that gave up waiting
+
+            handoff->state = ApvtsHandoff::State::running;
+        }
+
+        deleteApvts (state);
+
+        {
+            const std::lock_guard<std::mutex> lock (handoff->mutex);
+            handoff->state = ApvtsHandoff::State::done;
+        }
+
+        handoff->condition.notify_all();
+    });
+
+    if (! posted)
+    {
+        deleteApvts (state);
+        return;
+    }
+
+    std::unique_lock<std::mutex> lock (handoff->mutex);
+
+    const auto isDone = [&] { return handoff->state == ApvtsHandoff::State::done; };
+
+    if (handoff->condition.wait_for (lock, std::chrono::milliseconds (apvtsRetireTimeoutMs), isDone))
+        return;
+
+    if (handoff->state == ApvtsHandoff::State::pending)
+    {
+        handoff->state = ApvtsHandoff::State::cancelled;
+        lock.unlock();
+        deleteApvts (state);
+        return;
+    }
+
+    handoff->condition.wait (lock, isDone);
 }
 
 //==============================================================================

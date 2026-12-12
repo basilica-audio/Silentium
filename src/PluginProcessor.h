@@ -57,7 +57,34 @@ public:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
-    juce::AudioProcessorValueTreeState apvts;
+private:
+    // APVTS LIFETIME (issue #66). juce::AudioProcessorValueTreeState privately
+    // derives from juce::Timer, starts a 10 Hz timer in its constructor and
+    // re-arms it from every callback (JUCE 8.0.18
+    // juce_AudioProcessorValueTreeState.cpp), so it is ALWAYS running.
+    // Destroying it on a thread other than the message thread therefore races
+    // stopTimer() against a dispatched callback (data race on Timer::
+    // timerPeriodMs, and a callback in flight can touch the destroyed object).
+    //
+    // The APVTS is owned here, on the heap, with a deleter that always runs the
+    // actual destruction on the message thread (see ApvtsDeleter::operator()
+    // in the .cpp for the bounded hand-off and its fallback). It cannot simply
+    // be handed off and forgotten: the parameters belong to the AudioProcessor
+    // base (addParameter -> parameterTree) and ~APVTS removes its listeners from
+    // them, so it has to be gone before ~AudioProcessor runs. A member's
+    // destructor is the right place: it runs after presetManager (declared
+    // below, a listener on the APVTS) is gone and before the base class is.
+    struct ApvtsDeleter
+    {
+        void operator() (juce::AudioProcessorValueTreeState* state) const noexcept;
+    };
+
+    std::unique_ptr<juce::AudioProcessorValueTreeState, ApvtsDeleter> apvtsOwner;
+
+public:
+    // Reference to the heap-owned APVTS above, so every user keeps writing
+    // `processor.apvts.xyz` unchanged. Declared after apvtsOwner on purpose.
+    juce::AudioProcessorValueTreeState& apvts;
 
     // M2 preset system (.scaffold/specs/preset-system-m2.md,
     // src/presets/PresetManager.h). Constructed after apvts (its
@@ -119,6 +146,17 @@ public:
     // including ones retired by a destroyed processor whose destruction is
     // still queued for the message thread. Test observability only.
     static int getLiveLatencyPollerCount() noexcept;
+
+    // Number of APVTS instances that are alive. A destroyed processor's APVTS
+    // is gone before its destructor returns (that is the point of the
+    // hand-off), so tests can assert this immediately. Test observability only.
+    static int getLiveApvtsCount() noexcept;
+
+    // Upper bound on how long ~SilentiumAudioProcessor() waits for the message
+    // thread to destroy the APVTS when it is destroyed on any other thread. See
+    // ApvtsDeleter::operator() for why a bound is needed and what happens when
+    // it expires.
+    static constexpr int apvtsRetireTimeoutMs = 1000;
 
 private:
     // Message-thread poll that publishes a live Lookahead change to the host

@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The parameter tree (JUCE's `AudioProcessorValueTreeState`, which runs its own always-armed
+  10 Hz timer) is now destroyed on the message thread even when the host deletes the plugin on
+  another thread: the destroying thread waits for it, for at most one second. Closes a data race
+  that ThreadSanitizer reported. No audio-thread change and no sound change. (#66)
 - The plugin's 25 ms latency-poll timer no longer lives in the processor itself. Hosts such as
   the AU wrapper delete the processor on any thread without the MessageManagerLock, so an
   in-flight timer callback could run against a half-destroyed processor. The timer now sits in
