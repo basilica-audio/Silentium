@@ -6,7 +6,10 @@
 #include <juce_events/juce_events.h>
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <thread>
+#include <vector>
 
 // Regression coverage for the cross-thread bug class fixed in sibling plugins
 // Nave (basilica-audio/nave#28) and Triptych: message-thread-oriented host-
@@ -210,4 +213,151 @@ TEST_CASE ("Concurrent prepareToPlay and automation-driven live Lookahead reprep
     hostThread.join();
 
     REQUIRE_FALSE (sawNonFiniteOutput.load());
+}
+
+// SILENTIUM-06 (issue #60, second half): timer lifetime vs. host-side
+// destruction. The processor used to derive from juce::Timer and call
+// stopTimer() in its destructor. JUCE 8.0.18's AU wrapper deletes the
+// processor with no MessageManagerLock on a host-chosen thread
+// (JuceAU::~JuceAU: `juceFilter = nullptr`), and Timer::stopTimer() from a
+// non-message thread does not wait for a callback the message thread has
+// already picked up (juce_Timer.h; TimerThread::callTimers() drops its lock
+// before calling timerCallback()), so a 25 ms callback could run against a
+// half-destroyed processor.
+//
+// The fix keeps the Timer in a LatencyPoller object that is detached under a
+// mutex and then stopped/deleted on the message thread. This test drives that
+// lifecycle: several worker threads (never the message thread) construct,
+// prepare, automate Lookahead, process and destroy processors in a tight loop
+// while this thread - the message thread - pumps the dispatch loop so poller
+// callbacks fire concurrently with the destructors. A subset of iterations
+// sleeps ~one poll interval so a destructor lands right on a callback.
+//
+// WHAT THIS HARNESS CANNOT REPRODUCE FAITHFULLY: it is not the real AU
+// wrapper, so it cannot show the host's own thread/lock choices, only the
+// worst case (destruction off the message thread, no lock). The "no callback
+// after destruction" property is established structurally (the poller's owner
+// pointer is cleared under ownerMutex before any member dies) and checked
+// dynamically only by ASan/TSan builds (a late callback would be a
+// use-after-free / race report) plus the poller bookkeeping asserted below;
+// the default Debug build alone would very likely not crash even on the
+// pre-fix code.
+TEST_CASE ("Processors destroyed on non-message threads while timers are in flight retire their poller on the message thread", "[processor][threading][lifetime]")
+{
+    constexpr int numWorkers = 4;
+    constexpr int iterationsPerWorker = 250;
+
+    // Make sure the MessageManager (this thread) exists before workers start,
+    // so every processor starts a real timer.
+    auto* messageManager = juce::MessageManager::getInstance();
+    REQUIRE (messageManager != nullptr);
+    REQUIRE (messageManager->isThisTheMessageThread());
+
+    const auto baselinePollers = SilentiumAudioProcessor::getLiveLatencyPollerCount();
+
+    std::atomic<int> workersFinished { 0 };
+    std::atomic<int> processorsDestroyed { 0 };
+    std::atomic<bool> sawNonFiniteOutput { false };
+    std::atomic<bool> sawException { false };
+
+    std::vector<std::thread> workers;
+
+    for (int w = 0; w < numWorkers; ++w)
+    {
+        workers.emplace_back ([&, w]
+        {
+            try
+            {
+                for (int i = 0; i < iterationsPerWorker; ++i)
+                {
+                    auto processor = std::make_unique<SilentiumAudioProcessor>();
+                    processor->prepareToPlay (48000.0, 256);
+
+                    if (auto* lookahead = processor->apvts.getParameter (ParamIDs::lookahead))
+                        lookahead->setValueNotifyingHost (lookahead->convertTo0to1 (static_cast<float> ((i + w) % 21)));
+
+                    juce::AudioBuffer<float> buffer (2, 256);
+                    juce::MidiBuffer midi;
+
+                    for (int block = 0; block < 3; ++block)
+                    {
+                        TestHelpers::fillWithSine (buffer, 48000.0, 220.0);
+                        processor->processBlock (buffer, midi);
+
+                        if (! TestHelpers::allSamplesFinite (buffer))
+                            sawNonFiniteOutput.store (true, std::memory_order_relaxed);
+                    }
+
+                    // Every tenth iteration lives for roughly one poll
+                    // interval (22-29 ms), so the destructor races a
+                    // callback the message thread is dispatching.
+                    if (i % 10 == 0)
+                        std::this_thread::sleep_for (std::chrono::milliseconds (
+                            SilentiumAudioProcessor::latencyPollIntervalMs - 3 + (i / 10 + w) % 8));
+
+                    // prepareToPlay() again right before destruction: the
+                    // callback and this call share latencyReportMutex.
+                    processor->prepareToPlay (96000.0, 128);
+
+                    processor.reset(); // destroyed on this worker, not the message thread
+                    processorsDestroyed.fetch_add (1, std::memory_order_relaxed);
+                }
+            }
+            catch (...)
+            {
+                sawException.store (true);
+            }
+
+            workersFinished.fetch_add (1);
+        });
+    }
+
+    // This thread is the message thread: pump so poller callbacks and the
+    // retired pollers' destruction messages are delivered while workers run.
+    while (workersFinished.load() < numWorkers)
+        messageManager->runDispatchLoopUntil (1);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    REQUIRE_FALSE (sawException.load());
+    REQUIRE_FALSE (sawNonFiniteOutput.load());
+    REQUIRE (processorsDestroyed.load() == numWorkers * iterationsPerWorker);
+
+    // Every destroyed processor handed its Timer to the message thread; once
+    // the queue is drained none may remain.
+    const auto deadline = juce::Time::getMillisecondCounter() + 5000;
+
+    while (SilentiumAudioProcessor::getLiveLatencyPollerCount() != baselinePollers
+           && juce::Time::getMillisecondCounter() < deadline)
+        messageManager->runDispatchLoopUntil (5);
+
+    REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
+
+    // Keep pumping for a few poll intervals: a stray callback from a retired
+    // poller would touch freed processor state here (ASan/TSan trip-wire).
+    messageManager->runDispatchLoopUntil (4 * SilentiumAudioProcessor::latencyPollIntervalMs);
+    REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
+}
+
+TEST_CASE ("Processor destroyed on the message thread stops its poller immediately", "[processor][threading][lifetime]")
+{
+    auto* messageManager = juce::MessageManager::getInstance();
+    REQUIRE (messageManager->isThisTheMessageThread());
+
+    const auto baselinePollers = SilentiumAudioProcessor::getLiveLatencyPollerCount();
+
+    {
+        SilentiumAudioProcessor processor;
+        processor.prepareToPlay (44100.0, 512);
+        REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers + 1);
+
+        messageManager->runDispatchLoopUntil (2 * SilentiumAudioProcessor::latencyPollIntervalMs);
+    }
+
+    // Inline path: no queued message needed.
+    REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
+
+    messageManager->runDispatchLoopUntil (2 * SilentiumAudioProcessor::latencyPollIntervalMs);
+    REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
 }
