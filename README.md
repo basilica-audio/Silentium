@@ -58,8 +58,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full breakdown, inclu
 | M0 | Bootstrap - project skeleton, CI, docs | Done |
 | M1 | DSP completion - knee, duck mode, listen mode, external sidechain input, broadened test suite | Done |
 | M2 | Presets & state recall, research-derived deep-dive voicing pass, DE localisation | Done |
-| M3 | Custom GUI & accessibility | Planned |
-| M4 | Release engineering - signing, notarization, installers, v1.0.0 | Planned |
+| M3 | Custom GUI & accessibility | Photoreal editor shipped; new parameters have no dedicated control yet (automation and presets only) |
+| M4 | Release engineering - signing, notarization, installers, v1.0.0 | Signed and notarized macOS builds ship; v1.0.0 pending |
 <!-- ==END BODY== -->
 
 ## Documentation

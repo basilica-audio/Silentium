@@ -101,7 +101,8 @@ nothing else in the signal path adds any.
 
 *(v0.4.0)* Moving Lookahead while audio is running no longer waits for the
 host to re-prepare the plugin: the delay itself crossfades to its new length
-immediately (a 10 ms linear blend between the old and new tap), but the
+immediately (a 10 ms linear blend between the old and new tap; a move that
+arrives during a blend waits for it to finish), but the
 *reported* number the host uses for delay compensation only catches up a
 moment later, on the next tick of a 25 ms poll — the audio thread never calls
 `setLatencySamples()` directly, since that call isn't safe to make from
@@ -114,6 +115,10 @@ Turning **Smooth Open** on adds no reported latency at all: with it engaged
 or bypassed, the host sees the identical figure at Lookahead 0, 2.5, 5 and
 20 ms — the opening ramp is shaped entirely inside the lookahead window
 that's already being paid for.
+
+When the host bypasses the plugin, the audio still passes through the
+lookahead delay, so the bypassed track stays aligned with everything else at
+the reported latency.
 
 See [`docs/architecture.md`](architecture.md) for the full implementation-level
 breakdown (state machine details, real-time-safety notes, the `GateEngine`

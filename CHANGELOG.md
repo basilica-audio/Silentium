@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steps while dragging or automating the control. **Sound-changing only while Lookahead is
   moving**; a static setting renders as before. **Needs a listening sign-off before release.**
   (#58)
+- Documentation: README roadmap, architecture notes (live Lookahead, bypass, non-finite
+  input) and manual brought up to date. No sound change.
 
 ### Fixed
 

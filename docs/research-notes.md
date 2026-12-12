@@ -34,7 +34,7 @@ and `GateEngine.h`'s `last*` member defaults, which agree):
 | Hold | 0 - 500 ms | 20 ms | retriggered continuously while envelope > close threshold |
 | Release | 5 - 500 ms | 80 ms | ramp unity -> Range floor |
 | Range | -80 to 0 dB | -60 dB | floor attenuation; 0 dB = always open |
-| Lookahead | 0 - 20 ms | 5 ms | reported as host latency; structural (re-derived only on `prepare()`) |
+| Lookahead | 0 - 20 ms | 5 ms | reported as host latency; live since v0.4.0 (crossfaded between taps) |
 | SC HPF | 20 - 500 Hz | 80 Hz | sidechain-only, never touches main signal |
 | Knee | 0 - 24 dB | 0 dB | smoothstep blend band centred on Threshold; 0 dB = hard knee |
 | Duck | off/on | off | inverts openness (attenuate above Threshold) |
