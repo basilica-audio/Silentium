@@ -361,3 +361,146 @@ TEST_CASE ("Processor destroyed on the message thread stops its poller immediate
     messageManager->runDispatchLoopUntil (2 * SilentiumAudioProcessor::latencyPollIntervalMs);
     REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
 }
+
+// Issue #66: juce::AudioProcessorValueTreeState owns a private 10 Hz Timer
+// that is armed from construction and re-armed by every callback. The
+// processor therefore holds the APVTS on the heap and destroys it on the
+// message thread, from a member destructor (so it is gone before
+// ~AudioProcessor() removes the parameters ~APVTS() detaches from).
+//
+// The first test is the TSan regression: workers destroy processors while the
+// message thread pumps, right after an automation change and at random phases
+// of the APVTS callback cycle (flushParameterValuesToValueTree() shortens the
+// period to 20 ms while values keep changing). The property
+// that distinguishes this design from a fire-and-forget deletion is asserted
+// by the next test: the APVTS is already gone when the destructor returns.
+TEST_CASE ("APVTS timer is quiesced on the message thread before an off-thread destructor returns", "[processor][threading][lifetime]")
+{
+    constexpr int numWorkers = 3;
+    constexpr int iterationsPerWorker = 120;
+
+    auto* messageManager = juce::MessageManager::getInstance();
+    REQUIRE (messageManager->isThisTheMessageThread());
+
+    const auto baselineApvts = SilentiumAudioProcessor::getLiveApvtsCount();
+
+    std::atomic<int> workersFinished { 0 };
+
+    std::vector<std::thread> workers;
+
+    for (int w = 0; w < numWorkers; ++w)
+    {
+        workers.emplace_back ([&, w]
+        {
+            for (int i = 0; i < iterationsPerWorker; ++i)
+            {
+                auto processor = std::make_unique<SilentiumAudioProcessor>();
+
+                // Arm the faster 20 ms re-arm path inside the APVTS callback.
+                if (auto* threshold = processor->apvts.getParameter (ParamIDs::threshold))
+                    threshold->setValueNotifyingHost (static_cast<float> ((i * 7 + w) % 10) / 10.0f);
+
+                // Sleep 0-24 ms so the destructor lands at different phases
+                // of the APVTS timer (100 ms .. 20 ms period).
+                std::this_thread::sleep_for (std::chrono::milliseconds ((i * 5 + w * 3) % 25));
+
+                processor.reset();
+            }
+
+            workersFinished.fetch_add (1);
+        });
+    }
+
+    while (workersFinished.load() < numWorkers)
+        messageManager->runDispatchLoopUntil (1);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    // Nothing may be left behind (a leaked APVTS would also keep a timer alive).
+    messageManager->runDispatchLoopUntil (150);
+    REQUIRE (SilentiumAudioProcessor::getLiveApvtsCount() == baselineApvts);
+}
+
+TEST_CASE ("APVTS is gone by the time an off-thread destructor returns, even before the message thread pumps again", "[processor][threading][lifetime]")
+{
+    auto* messageManager = juce::MessageManager::getInstance();
+    REQUIRE (messageManager->isThisTheMessageThread());
+
+    const auto baselineApvts = SilentiumAudioProcessor::getLiveApvtsCount();
+
+    auto processor = std::make_unique<SilentiumAudioProcessor>();
+    REQUIRE (SilentiumAudioProcessor::getLiveApvtsCount() == baselineApvts + 1);
+
+    std::atomic<bool> destroyed { false };
+    std::atomic<int> liveRightAfterDestroy { -1 };
+
+    std::thread worker ([&]
+    {
+        processor.reset();
+        liveRightAfterDestroy.store (SilentiumAudioProcessor::getLiveApvtsCount());
+        destroyed.store (true);
+    });
+
+    while (! destroyed.load())
+        messageManager->runDispatchLoopUntil (1);
+
+    worker.join();
+
+    // Observed on the worker itself, before this thread ran anything further.
+    REQUIRE (liveRightAfterDestroy.load() == baselineApvts);
+}
+
+// The host may block the message thread on the very thread that destroys the
+// plugin. The destructor must then give up waiting after
+// apvtsRetireTimeoutMs and still complete (degraded mode: it deletes the
+// APVTS itself); the queued message must turn into a harmless no-op.
+// The message thread is deliberately NOT pumped while the worker destroys.
+TEST_CASE ("Off-thread destruction with a stalled message thread is bounded and leaves no stale task", "[processor][threading][lifetime]")
+{
+    auto* messageManager = juce::MessageManager::getInstance();
+    REQUIRE (messageManager->isThisTheMessageThread());
+
+    const auto baselineApvts = SilentiumAudioProcessor::getLiveApvtsCount();
+    const auto baselinePollers = SilentiumAudioProcessor::getLiveLatencyPollerCount();
+
+    auto processor = std::make_unique<SilentiumAudioProcessor>();
+
+    std::atomic<bool> destroyed { false };
+    const auto start = std::chrono::steady_clock::now();
+
+    std::thread worker ([&]
+    {
+        processor.reset();
+        destroyed.store (true);
+    });
+
+    // Not pumping: just wait, with a generous ceiling so a regression to an
+    // unbounded wait fails the test instead of hanging the suite.
+    const auto ceiling = start + std::chrono::milliseconds (10 * SilentiumAudioProcessor::apvtsRetireTimeoutMs);
+
+    while (! destroyed.load() && std::chrono::steady_clock::now() < ceiling)
+        std::this_thread::sleep_for (std::chrono::milliseconds (5));
+
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - start).count();
+    const bool finishedInTime = destroyed.load();
+
+    if (! finishedInTime)
+    {
+        // Unblock the worker so the thread can be joined before failing.
+        while (! destroyed.load())
+            messageManager->runDispatchLoopUntil (1);
+    }
+
+    worker.join();
+
+    REQUIRE (finishedInTime);
+    REQUIRE (elapsedMs >= SilentiumAudioProcessor::apvtsRetireTimeoutMs - 100);
+    REQUIRE (SilentiumAudioProcessor::getLiveApvtsCount() == baselineApvts);
+
+    // Now deliver the cancelled task and the retired poller's deletion: both
+    // must be harmless (ASan/TSan would trip on a stale delete).
+    messageManager->runDispatchLoopUntil (100);
+    REQUIRE (SilentiumAudioProcessor::getLiveApvtsCount() == baselineApvts);
+    REQUIRE (SilentiumAudioProcessor::getLiveLatencyPollerCount() == baselinePollers);
+}
