@@ -145,7 +145,7 @@ jobs:
       # Validates the signed, stapled bundles in stage/ (what actually ships).
       - name: Validate shipped artefacts (macOS)
         timeout-minutes: 20
-        uses: basilica-audio/.github/validate-macos@816a7c155e99d266f5a9b8cecd002b4328f30ada # v1
+        uses: basilica-audio/.github/validate-macos@c12350d713ea125b7ed842495db919eb2ee5347a # v1.1
         with:
           vst3-path: ${{ steps.shipped.outputs.vst3_path }}
           component-path: ${{ steps.shipped.outputs.component_path }}

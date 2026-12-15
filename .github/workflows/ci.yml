@@ -71,7 +71,7 @@ jobs:
 
       - name: Test the x86_64 slice (macOS)
         if: runner.os == 'macOS'
-        uses: basilica-audio/.github/test-macos-x86_64@816a7c155e99d266f5a9b8cecd002b4328f30ada # v1
+        uses: basilica-audio/.github/test-macos-x86_64@c12350d713ea125b7ed842495db919eb2ee5347a # v1.1
 
       - name: Test (Windows)
         if: runner.os == 'Windows'
@@ -129,7 +129,7 @@ jobs:
       - name: Validate slices, pluginval and auval (macOS)
         if: runner.os == 'macOS'
         timeout-minutes: 20
-        uses: basilica-audio/.github/validate-macos@816a7c155e99d266f5a9b8cecd002b4328f30ada # v1
+        uses: basilica-audio/.github/validate-macos@c12350d713ea125b7ed842495db919eb2ee5347a # v1.1
         with:
           vst3-path: ${{ steps.artefacts.outputs.vst3_path }}
           component-path: ${{ steps.artefacts.outputs.component_path }}
@@ -195,3 +195,26 @@ jobs:
           name: silentium-${{ matrix.os }}
           path: build/Silentium_artefacts/**
           if-no-files-found: error
+
+  sanitizers:
+    name: Sanitizers (macOS, Debug, ASan + UBSan)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set CPM source cache path
+        run: echo "CPM_SOURCE_CACHE=$HOME/.cache/CPM" >> "$GITHUB_ENV"
+
+      - name: Cache CPM dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CPM_SOURCE_CACHE }}
+          key: ${{ runner.os }}-cpm-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-cpm-
+
+      - name: Debug tests under AddressSanitizer and UndefinedBehaviorSanitizer
+        uses: basilica-audio/.github/test-macos-sanitized@c12350d713ea125b7ed842495db919eb2ee5347a # v1.1
